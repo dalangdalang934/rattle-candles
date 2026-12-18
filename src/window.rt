@@ -1,0 +1,10 @@
+//! Native Rattle window arithmetic.
+#![dialect(Rattle)]
+
+#[total]
+pub fn bucket_start(timestamp: u64, interval: u64) -> u64
+    requires { 0 < interval }
+    ensures { result + timestamp % interval ≡ timestamp }
+{
+    timestamp - timestamp % interval
+}

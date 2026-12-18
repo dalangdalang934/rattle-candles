@@ -1,0 +1,108 @@
+use rattle_candles::{Candle, Error, SCALE, Trade, aggregate};
+
+const USAGE: &str = "Rattle Candles | OHLCV fixed-window aggregator
+Usage: candles INTERVAL_SECONDS TIMESTAMP:PRICE:QUANTITY [...]
+Example: candles 60 59:100:1 60:110:2 61:90:3 180:120:1
+Prices and quantities accept up to 8 decimal places; timestamps are seconds.";
+
+fn message(error: Error) -> &'static str {
+    match error {
+        Error::ZeroInterval => "interval must be positive",
+        Error::ZeroPrice => "price must be positive",
+        Error::ZeroQuantity => "quantity must be positive",
+        Error::UnorderedTrades => "trades must be ordered by timestamp",
+        Error::Overflow => "value exceeds the supported range",
+    }
+}
+
+fn decimal(text: &str) -> Result<u64, &'static str> {
+    let invalid = "expected a nonnegative decimal with at most 8 places";
+    let (whole, fraction) = match text.split_once('.') {
+        Some((_, "")) => return Err(invalid),
+        Some(parts) => parts,
+        None => (text, ""),
+    };
+    if whole.is_empty() || fraction.len() > 8 {
+        return Err(invalid);
+    }
+    let mut value = 0u64;
+    for part in [whole, fraction] {
+        for digit in part.bytes() {
+            if !digit.is_ascii_digit() {
+                return Err(invalid);
+            }
+            value = value.checked_mul(10).ok_or("number too large")?;
+            value = value
+                .checked_add((digit - b'0') as u64)
+                .ok_or("number too large")?;
+        }
+    }
+    for _ in fraction.len()..8 {
+        value = value.checked_mul(10).ok_or("number too large")?;
+    }
+    Ok(value)
+}
+
+fn display(value: u64) -> String {
+    format!("{}.{:08}", value / SCALE, value % SCALE)
+}
+
+fn parse_trade(text: &str) -> Result<Trade, &'static str> {
+    let mut parts = text.split(':');
+    let timestamp = parts.next().ok_or("expected TIMESTAMP:PRICE:QUANTITY")?;
+    let price = parts.next().ok_or("expected TIMESTAMP:PRICE:QUANTITY")?;
+    let quantity = parts.next().ok_or("expected TIMESTAMP:PRICE:QUANTITY")?;
+    if parts.next().is_some() {
+        return Err("expected TIMESTAMP:PRICE:QUANTITY");
+    }
+    Ok(Trade {
+        timestamp: timestamp
+            .parse()
+            .map_err(|_| "timestamp must be whole seconds")?,
+        price: decimal(price)?,
+        quantity: decimal(quantity)?,
+    })
+}
+
+fn print(candle: &Candle) {
+    println!(
+        "{}-{} O={} H={} L={} C={} V={} N={}",
+        candle.start,
+        candle.end,
+        display(candle.open),
+        display(candle.high),
+        display(candle.low),
+        display(candle.close),
+        display(candle.volume),
+        candle.trades
+    );
+}
+
+fn run(args: &[String]) -> Result<(), &'static str> {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.len() < 2 {
+        return Err(USAGE);
+    }
+    let interval = args[0]
+        .parse()
+        .map_err(|_| "interval must be whole seconds")?;
+    let mut trades = Vec::new();
+    for item in &args[1..] {
+        trades.push(parse_trade(item)?);
+    }
+    for candle in aggregate(&trades, interval).map_err(message)? {
+        print(&candle);
+    }
+    Ok(())
+}
+
+pub fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(error) = run(&args) {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
+}

@@ -1,0 +1,7 @@
+//! Fixed-window OHLCV aggregation for ordered market trades.
+#![dialect(Rust)]
+
+mod candles;
+mod window;
+
+pub use candles::{Candle, Error, SCALE, Trade, aggregate};

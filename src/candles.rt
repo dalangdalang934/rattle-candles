@@ -1,0 +1,173 @@
+//! Ordered trades become epoch-aligned candles; empty windows are omitted.
+
+pub const SCALE: u64 = 100_000_000;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    ZeroInterval,
+    ZeroPrice,
+    ZeroQuantity,
+    UnorderedTrades,
+    Overflow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Trade {
+    pub timestamp: u64,
+    pub price: u64,
+    pub quantity: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candle {
+    pub start: u64,
+    pub end: u64,
+    pub open: u64,
+    pub high: u64,
+    pub low: u64,
+    pub close: u64,
+    pub volume: u64,
+    pub trades: u64,
+}
+
+impl Candle {
+    fn from_trade(start: u64, end: u64, trade: Trade) -> Self {
+        Self {
+            start,
+            end,
+            open: trade.price,
+            high: trade.price,
+            low: trade.price,
+            close: trade.price,
+            volume: trade.quantity,
+            trades: 1,
+        }
+    }
+
+    fn push(&mut self, trade: Trade) -> Result<(), Error> {
+        self.high = self.high.max(trade.price);
+        self.low = self.low.min(trade.price);
+        self.close = trade.price;
+        self.volume = self
+            .volume
+            .checked_add(trade.quantity)
+            .ok_or(Error::Overflow)?;
+        self.trades = self.trades.checked_add(1).ok_or(Error::Overflow)?;
+        Ok(())
+    }
+}
+
+/// Aggregate ordered trades into `[start, end)` windows aligned to Unix epoch.
+/// No candle is emitted for a window without trades.
+pub fn aggregate(trades: &[Trade], interval: u64) -> Result<Vec<Candle>, Error> {
+    if interval == 0 {
+        return Err(Error::ZeroInterval);
+    }
+    let mut candles = Vec::new();
+    let mut current: Option<Candle> = None;
+    let mut previous_timestamp = None;
+
+    for &trade in trades {
+        if trade.price == 0 {
+            return Err(Error::ZeroPrice);
+        }
+        if trade.quantity == 0 {
+            return Err(Error::ZeroQuantity);
+        }
+        if previous_timestamp.is_some_and(|timestamp| trade.timestamp < timestamp) {
+            return Err(Error::UnorderedTrades);
+        }
+        previous_timestamp = Some(trade.timestamp);
+
+        let start = crate::window::bucket_start(trade.timestamp, interval);
+        let end = start.checked_add(interval).ok_or(Error::Overflow)?;
+        match current.as_mut() {
+            Some(candle) if candle.start == start => candle.push(trade)?,
+            _ => {
+                if let Some(candle) = current.take() {
+                    candles.push(candle);
+                }
+                current = Some(Candle::from_trade(start, end, trade));
+            }
+        }
+    }
+    if let Some(candle) = current {
+        candles.push(candle);
+    }
+    Ok(candles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boundaries_and_empty_windows() {
+        let trades = [
+            Trade {
+                timestamp: 59,
+                price: 100 * SCALE,
+                quantity: SCALE,
+            },
+            Trade {
+                timestamp: 60,
+                price: 110 * SCALE,
+                quantity: 2 * SCALE,
+            },
+            Trade {
+                timestamp: 61,
+                price: 90 * SCALE,
+                quantity: 3 * SCALE,
+            },
+            Trade {
+                timestamp: 180,
+                price: 120 * SCALE,
+                quantity: SCALE,
+            },
+        ];
+        let candles = aggregate(&trades, 60).unwrap();
+        assert_eq!(candles.len(), 3);
+        assert_eq!((candles[1].start, candles[1].end), (60, 120));
+        assert_eq!(
+            (
+                candles[1].open,
+                candles[1].high,
+                candles[1].low,
+                candles[1].close
+            ),
+            (110 * SCALE, 110 * SCALE, 90 * SCALE, 90 * SCALE)
+        );
+        assert_eq!((candles[1].volume, candles[1].trades), (5 * SCALE, 2));
+        assert_eq!(candles[2].start, 180);
+    }
+
+    #[test]
+    fn rejects_bad_input_and_overflow() {
+        let reversed = [
+            Trade {
+                timestamp: 2,
+                price: SCALE,
+                quantity: SCALE,
+            },
+            Trade {
+                timestamp: 1,
+                price: SCALE,
+                quantity: SCALE,
+            },
+        ];
+        assert_eq!(aggregate(&reversed, 60), Err(Error::UnorderedTrades));
+        let overflow = [
+            Trade {
+                timestamp: 1,
+                price: SCALE,
+                quantity: u64::MAX,
+            },
+            Trade {
+                timestamp: 2,
+                price: SCALE,
+                quantity: 1,
+            },
+        ];
+        assert_eq!(aggregate(&overflow, 60), Err(Error::Overflow));
+    }
+}
